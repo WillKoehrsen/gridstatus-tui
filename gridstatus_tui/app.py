@@ -1,5 +1,8 @@
 """GridStatus TUI application."""
 
+from datetime import datetime, timedelta, timezone
+
+from rich.text import Text
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
@@ -20,13 +23,16 @@ from textual_plotext import PlotextPlot
 
 from gridstatus_tui.api import (
     LMPPoint,
+    LoadPoint,
     fetch_fuel_mix,
     fetch_isos_latest,
     fetch_lmp,
+    fetch_load,
     get_api_key,
     parse_fuel_mix_response,
     parse_isos_latest,
     parse_lmp_response,
+    parse_load_response,
 )
 from gridstatus_tui.constants import (
     DEFAULT_FUEL_COLOR,
@@ -57,6 +63,7 @@ class GridStatusApp(App):
     """Terminal UI for GridStatus energy market data."""
 
     TITLE = "GridStatus"
+    TAB_IDS = ["tab-fuel-mix", "tab-load", "tab-renewables", "tab-isos-latest", "tab-lmp"]
     CSS = """
     Screen {
         background: $surface;
@@ -79,6 +86,18 @@ class GridStatusApp(App):
         background: $success;
         color: $text;
         text-style: bold;
+    }
+
+    #date-bar {
+        height: auto;
+        layout: horizontal;
+        align: center middle;
+        padding: 0 1;
+    }
+
+    #date-label {
+        width: auto;
+        padding: 0 2;
     }
 
     #tabs {
@@ -108,6 +127,10 @@ class GridStatusApp(App):
         height: 1fr;
     }
 
+    #load-content {
+        height: 1fr;
+    }
+
     #lmp-content {
         height: 1fr;
     }
@@ -120,6 +143,10 @@ class GridStatusApp(App):
 
     #lmp-location-selector {
         width: 40;
+    }
+
+    #renewables-content {
+        height: 1fr;
     }
 
     #lmp-chart-container {
@@ -144,17 +171,25 @@ class GridStatusApp(App):
         Binding("6", "iso(5)", "PJM", show=False),
         Binding("7", "iso(6)", "SPP", show=False),
         Binding("8", "iso(7)", "IESO", show=False),
+        Binding("[", "prev_day", "Prev Day"),
+        Binding("]", "next_day", "Next Day"),
+        Binding("t", "today", "Today"),
+        Binding("tab", "next_tab", "Next Tab", priority=True),
+        Binding("shift+tab", "prev_tab", "Prev Tab", priority=True),
     ]
 
     iso_index: reactive[int] = reactive(0, init=False)
+    date_offset: reactive[int] = reactive(0, init=False)
 
     def __init__(self) -> None:
         super().__init__()
         self._time_labels: list[str] = []
         self._fuel_data: dict[str, list[float]] = {}
         self._fuel_types: list[str] = []
+        self._load_points: list[LoadPoint] = []
         self._rt_lmp: list[LMPPoint] = []
         self._dam_lmp: list[LMPPoint] = []
+        self._isos_latest_records: list = []
         self._lmp_location: str = ISO_DEFAULT_LMP_LOCATION[ISOS[0]["id"]]
 
     def compose(self) -> ComposeResult:
@@ -165,9 +200,18 @@ class GridStatusApp(App):
                 if i == 0:
                     btn.add_class("-active")
                 yield btn
+        with Horizontal(id="date-bar"):
+            yield Button("◄ Prev", id="date-prev", classes="date-btn")
+            yield Static("Last 24 Hours", id="date-label")
+            yield Button("Next ►", id="date-next", classes="date-btn", disabled=True)
+            yield Button("Today", id="date-today", classes="date-btn", disabled=True)
         with TabbedContent(id="tabs"):
             with TabPane("Fuel Mix", id="tab-fuel-mix"):
                 yield Vertical(id="fuel-mix-content")
+            with TabPane("Load", id="tab-load"):
+                yield Vertical(id="load-content")
+            with TabPane("Renewables", id="tab-renewables"):
+                yield Vertical(id="renewables-content")
             with TabPane("ISOs Latest", id="tab-isos-latest"):
                 yield Vertical(id="isos-latest-content")
             with TabPane("LMP Prices", id="tab-lmp"):
@@ -183,6 +227,7 @@ class GridStatusApp(App):
 
     def on_mount(self) -> None:
         self._load_fuel_mix()
+        self._load_load()
         self._load_isos_latest()
         self._update_lmp_selector()
         self._load_lmp()
@@ -197,6 +242,9 @@ class GridStatusApp(App):
             else:
                 btn.remove_class("-active")
         self._load_fuel_mix()
+        self._load_load()
+        if self._isos_latest_records:
+            self._render_isos_latest_table(self._isos_latest_records)
         self._update_lmp_selector()
         self._load_lmp()
 
@@ -208,6 +256,12 @@ class GridStatusApp(App):
                 if iso["id"] == iso_id:
                     self.iso_index = i
                     break
+        elif btn_id == "date-prev":
+            self.action_prev_day()
+        elif btn_id == "date-next":
+            self.action_next_day()
+        elif btn_id == "date-today":
+            self.action_today()
 
     def action_iso(self, index: int) -> None:
         if 0 <= index < len(ISOS):
@@ -219,10 +273,56 @@ class GridStatusApp(App):
     def action_next_iso(self) -> None:
         self.iso_index = (self.iso_index + 1) % len(ISOS)
 
+    def action_next_tab(self) -> None:
+        tabs = self.query_one(TabbedContent)
+        current = tabs.active
+        idx = self.TAB_IDS.index(current) if current in self.TAB_IDS else -1
+        tabs.active = self.TAB_IDS[(idx + 1) % len(self.TAB_IDS)]
+
+    def action_prev_tab(self) -> None:
+        tabs = self.query_one(TabbedContent)
+        current = tabs.active
+        idx = self.TAB_IDS.index(current) if current in self.TAB_IDS else 0
+        tabs.active = self.TAB_IDS[(idx - 1) % len(self.TAB_IDS)]
+
     def action_refresh(self) -> None:
         self._load_fuel_mix()
+        self._load_load()
         self._load_isos_latest()
         self._load_lmp()
+
+    # --- Date navigation ---
+
+    def _get_end_time(self) -> datetime:
+        return datetime.now(timezone.utc) - timedelta(days=self.date_offset)
+
+    def _get_date_suffix(self) -> str:
+        if self.date_offset == 0:
+            return "Last 24 Hours"
+        end = self._get_end_time()
+        return end.strftime("%b %d, %Y")
+
+    def _update_date_label(self) -> None:
+        label = self.query_one("#date-label", Static)
+        label.update(self._get_date_suffix())
+        at_today = self.date_offset == 0
+        self.query_one("#date-next", Button).disabled = at_today
+        self.query_one("#date-today", Button).disabled = at_today
+
+    def watch_date_offset(self, old: int, new: int) -> None:
+        self._update_date_label()
+        self._load_fuel_mix()
+        self._load_load()
+        self._load_lmp()
+
+    def action_prev_day(self) -> None:
+        self.date_offset += 1
+
+    def action_next_day(self) -> None:
+        self.date_offset = max(0, self.date_offset - 1)
+
+    def action_today(self) -> None:
+        self.date_offset = 0
 
     # --- Fuel Mix ---
 
@@ -239,18 +339,24 @@ class GridStatusApp(App):
         content = self.query_one("#fuel-mix-content")
         content.remove_children()
         content.mount(Vertical(LoadingIndicator(), classes="fill center-middle"))
+        renewables = self.query_one("#renewables-content")
+        renewables.remove_children()
+        renewables.mount(Vertical(LoadingIndicator(), classes="fill center-middle"))
         self._fetch_fuel_mix()
 
     @work(exclusive=True, group="fuel-mix")
     async def _fetch_fuel_mix(self) -> None:
         iso = ISOS[self.iso_index]
         try:
-            raw = await fetch_fuel_mix(iso["id"])
+            raw = await fetch_fuel_mix(iso["id"], end_time=self._get_end_time())
             time_labels, fuel_data, fuel_types = parse_fuel_mix_response(raw)
 
             if not time_labels:
                 self._show_fuel_mix_message(
                     f"[bold yellow]No fuel mix data for {iso['name']}[/bold yellow]"
+                )
+                self._show_renewables_message(
+                    f"[bold yellow]No renewable data for {iso['name']}[/bold yellow]"
                 )
                 return
 
@@ -258,9 +364,11 @@ class GridStatusApp(App):
             self._fuel_data = fuel_data
             self._fuel_types = fuel_types
             self._render_fuel_mix_chart()
+            self._render_renewables_chart()
 
         except Exception as e:
             self._show_fuel_mix_message(f"[bold red]Error:[/bold red] {e}")
+            self._show_renewables_message(f"[bold red]Error:[/bold red] {e}")
 
     def _show_fuel_mix_message(self, text: str) -> None:
         content = self.query_one("#fuel-mix-content")
@@ -324,8 +432,199 @@ class GridStatusApp(App):
         ticks = list(range(0, n, step))
         plt.xticks(ticks, [time_labels[i] for i in ticks])
 
-        plt.title(f"Fuel Mix — {iso['name']} — Last 24 Hours")
+        plt.title(f"Fuel Mix — {iso['name']} — {self._get_date_suffix()}")
         plt.ylabel("MW")
+        plt.xlabel("Time (UTC)")
+
+        chart.refresh()
+
+    # --- Renewables ---
+
+    def _show_renewables_message(self, text: str) -> None:
+        content = self.query_one("#renewables-content")
+        content.remove_children()
+        content.mount(Static(text, classes="pad-message"))
+
+    def _render_renewables_chart(self) -> None:
+        content = self.query_one("#renewables-content")
+        content.remove_children()
+        chart = PlotextPlot(classes="fill")
+        content.mount(chart)
+        self.call_after_refresh(self._draw_renewables_chart)
+
+    def _draw_renewables_chart(self) -> None:
+        try:
+            content = self.query_one("#renewables-content")
+            chart = content.query_one(PlotextPlot)
+        except Exception:
+            return
+
+        plt = chart.plt
+        plt.clear_figure()
+        plt.theme("dark")
+
+        iso = ISOS[self.iso_index]
+        time_labels = self._time_labels
+        fuel_data = self._fuel_data
+
+        if not time_labels or not fuel_data:
+            return
+
+        n = len(time_labels)
+        x = list(range(n))
+
+        # Extract renewable fuel series
+        wind = fuel_data.get("wind", [0] * n)
+        solar = fuel_data.get("solar", [0] * n)
+        btm_solar = fuel_data.get("btm_solar", [0] * n)
+
+        # Compute total renewable at each time point
+        total_renewable = [
+            (wind[i] if i < len(wind) else 0)
+            + (solar[i] if i < len(solar) else 0)
+            + (btm_solar[i] if i < len(btm_solar) else 0)
+            for i in range(n)
+        ]
+
+        # Check if there's any renewable data at all
+        if all(v == 0 for v in total_renewable):
+            self._show_renewables_message(
+                f"[bold yellow]No renewable generation data for {iso['name']}[/bold yellow]"
+            )
+            return
+
+        # Compute total generation and renewable percentage
+        total_generation = [0.0] * n
+        for fuel_values in fuel_data.values():
+            for i in range(min(n, len(fuel_values))):
+                total_generation[i] += fuel_values[i]
+
+        renewable_pct = [
+            (total_renewable[i] / total_generation[i] * 100)
+            if total_generation[i] > 0
+            else 0
+            for i in range(n)
+        ]
+        max_pct = max(renewable_pct) if renewable_pct else 0
+
+        # Plot individual renewable lines (skip if all zeros)
+        has_series = False
+        if wind and not all(v == 0 for v in wind):
+            plt.plot(x, wind, label="Wind", color=(39, 110, 14))
+            has_series = True
+        if solar and not all(v == 0 for v in solar):
+            plt.plot(x, solar, label="Solar", color=(255, 255, 0))
+            has_series = True
+        if btm_solar and not all(v == 0 for v in btm_solar):
+            plt.plot(x, btm_solar, label="BTM Solar", color=(255, 233, 68))
+            has_series = True
+
+        # Plot total renewables line
+        if has_series:
+            plt.plot(x, total_renewable, label="Total Renewables", color=(50, 200, 200))
+
+        # X-axis: ~12 evenly spaced time labels
+        step = max(1, n // 12)
+        ticks = list(range(0, n, step))
+        plt.xticks(ticks, [time_labels[i] for i in ticks])
+
+        plt.title(
+            f"Renewables — {iso['name']} — {self._get_date_suffix()}"
+            f" — Peak {max_pct:.0f}%"
+        )
+        plt.ylabel("MW")
+        plt.xlabel("Time (UTC)")
+
+        chart.refresh()
+
+    # --- Load ---
+
+    def _load_load(self) -> None:
+        if not get_api_key():
+            return
+        content = self.query_one("#load-content")
+        content.remove_children()
+        content.mount(Vertical(LoadingIndicator(), classes="fill center-middle"))
+        self._fetch_load()
+
+    @work(exclusive=True, group="load")
+    async def _fetch_load(self) -> None:
+        iso = ISOS[self.iso_index]
+        try:
+            raw = await fetch_load(iso["id"], end_time=self._get_end_time())
+            points = parse_load_response(raw)
+
+            if not points:
+                self._show_load_message(
+                    f"[bold yellow]No load data for {iso['name']}[/bold yellow]"
+                )
+                return
+
+            self._load_points = points
+            self._render_load_chart()
+
+        except Exception as e:
+            self._show_load_message(f"[bold red]Error:[/bold red] {e}")
+
+    def _show_load_message(self, text: str) -> None:
+        content = self.query_one("#load-content")
+        content.remove_children()
+        content.mount(Static(text, classes="pad-message"))
+
+    def _render_load_chart(self) -> None:
+        content = self.query_one("#load-content")
+        content.remove_children()
+        chart = PlotextPlot(classes="fill")
+        content.mount(chart)
+        self.call_after_refresh(self._draw_load_chart)
+
+    def _draw_load_chart(self) -> None:
+        try:
+            content = self.query_one("#load-content")
+            chart = content.query_one(PlotextPlot)
+        except Exception:
+            return
+
+        plt = chart.plt
+        plt.clear_figure()
+        plt.theme("dark")
+
+        iso = ISOS[self.iso_index]
+        points = self._load_points
+
+        if not points:
+            return
+
+        x = list(range(len(points)))
+
+        # Plot Load Forecast first (behind others), dashed gray
+        forecast_vals = [p.load_forecast for p in points]
+        if any(v is not None for v in forecast_vals):
+            y = [v / 1000 if v is not None else None for v in forecast_vals]
+            # Replace None with 0 for plotting; plotext doesn't support None
+            y_plot = [v if v is not None else 0 for v in y]
+            plt.plot(x, y_plot, label="Load Forecast", color=(150, 150, 150))
+
+        # Plot Load, solid blue
+        load_vals = [p.load for p in points]
+        if any(v is not None for v in load_vals):
+            y_plot = [v / 1000 if v is not None else 0 for v in load_vals]
+            plt.plot(x, y_plot, label="Load", color=(50, 130, 220))
+
+        # Plot Net Load, solid green
+        net_load_vals = [p.net_load for p in points]
+        if any(v is not None for v in net_load_vals):
+            y_plot = [v / 1000 if v is not None else 0 for v in net_load_vals]
+            plt.plot(x, y_plot, label="Net Load", color=(80, 180, 50))
+
+        # X-axis: ~12 evenly spaced time labels
+        n = len(points)
+        step = max(1, n // 12)
+        ticks = list(range(0, n, step))
+        plt.xticks(ticks, [points[i].time_label for i in ticks])
+
+        plt.title(f"Load — {iso['name']} — {self._get_date_suffix()}")
+        plt.ylabel("GW")
         plt.xlabel("Time (UTC)")
 
         chart.refresh()
@@ -352,6 +651,7 @@ class GridStatusApp(App):
                 )
                 return
 
+            self._isos_latest_records = records
             self._render_isos_latest_table(records)
 
         except Exception as e:
@@ -369,23 +669,58 @@ class GridStatusApp(App):
         table = DataTable(zebra_stripes=True)
         content.mount(table)
 
-        table.add_columns(
-            "ISO",
-            "Load (MW)",
-            "Net Load (MW)",
-            "Price ($/MWh)",
-            "Main Source",
-            "Updated",
-        )
+        table.add_column("ISO", width=8)
+        table.add_column("Load (MW)", width=14)
+        table.add_column("Net Load (MW)", width=16)
+        table.add_column("Price ($/MWh)", width=16)
+        table.add_column("Main Source", width=14)
+        table.add_column("Updated", width=12)
 
         for rec in records:
+            # Bold ISO name, highlight the currently selected one
+            iso_text = Text(rec.iso, style="bold")
+            current_iso = ISOS[self.iso_index]["name"]
+            if rec.iso == current_iso:
+                iso_text = Text(f"● {rec.iso}", style="bold green")
+
+            # Right-align numeric values
+            load_text = Text(_fmt_mw(rec.load), justify="right")
+            net_load_text = Text(_fmt_mw(rec.net_load), justify="right")
+
+            # Color-code price: green for low, yellow for mid, red for high
+            price_str = _fmt_price(rec.lmp)
+            if rec.lmp is not None:
+                if rec.lmp < 25:
+                    price_style = "green"
+                elif rec.lmp < 50:
+                    price_style = "yellow"
+                else:
+                    price_style = "red"
+            else:
+                price_style = "dim"
+            price_text = Text(price_str, style=price_style, justify="right")
+
+            source_text = Text(_fmt_source(rec.primary_source))
+
+            # Color-code freshness: green=recent, yellow=stale, dim=old
+            time_str = rec.load_time
+            if "now" in time_str or "1m" in time_str:
+                time_style = "green"
+            elif any(x in time_str for x in ("2m", "3m", "4m", "5m")):
+                time_style = "green dim"
+            elif "ago" in time_str:
+                time_style = "yellow"
+            else:
+                time_style = "dim"
+            time_text = Text(time_str, style=time_style, justify="right")
+
             table.add_row(
-                rec.iso,
-                _fmt_mw(rec.load),
-                _fmt_mw(rec.net_load),
-                _fmt_price(rec.lmp),
-                _fmt_source(rec.primary_source),
-                rec.load_time,
+                iso_text,
+                load_text,
+                net_load_text,
+                price_text,
+                source_text,
+                time_text,
             )
 
 
@@ -419,7 +754,9 @@ class GridStatusApp(App):
     async def _fetch_lmp(self) -> None:
         iso = ISOS[self.iso_index]
         try:
-            rt_raw, dam_raw = await fetch_lmp(iso["id"], self._lmp_location)
+            rt_raw, dam_raw = await fetch_lmp(
+                iso["id"], self._lmp_location, end_time=self._get_end_time()
+            )
             self._rt_lmp = parse_lmp_response(rt_raw)
             self._dam_lmp = parse_lmp_response(dam_raw)
 
@@ -480,7 +817,7 @@ class GridStatusApp(App):
             ticks = list(range(0, n, step))
             plt.xticks(ticks, [points[i].time_label for i in ticks])
 
-        plt.title(f"LMP — {iso['name']} — {location} — Last 24h")
+        plt.title(f"LMP — {iso['name']} — {location} — {self._get_date_suffix()}")
         plt.ylabel("$/MWh")
         plt.xlabel("Time (UTC)")
 

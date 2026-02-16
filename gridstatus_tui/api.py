@@ -27,19 +27,22 @@ def _make_client() -> httpx.AsyncClient:
 # --- Fuel Mix ---
 
 
-async def fetch_fuel_mix(iso_id: str, hours: int = 24) -> dict:
+async def fetch_fuel_mix(
+    iso_id: str, hours: int = 24, end_time: datetime | None = None
+) -> dict:
     """Fetch fuel mix data for an ISO over the last N hours."""
     api_key = get_api_key()
     if not api_key:
         raise ValueError("GRIDSTATUS_API_KEY not set")
 
-    now = datetime.now(timezone.utc)
-    start = now - timedelta(hours=hours)
+    if end_time is None:
+        end_time = datetime.now(timezone.utc)
+    start = end_time - timedelta(hours=hours)
 
     url = f"{API_BASE_URL}/datasets/{iso_id}_standardized_5_min/query"
     params = {
         "start_time": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "end_time": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "end_time": end_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "resample_frequency": "1_HOUR",
         "return_format": "json",
         "json_schema": "array-of-arrays",
@@ -115,6 +118,103 @@ def parse_fuel_mix_response(
     )
 
     return time_labels, fuel_data, fuel_types
+
+
+# --- Load ---
+
+
+async def fetch_load(
+    iso_id: str, hours: int = 24, end_time: datetime | None = None
+) -> dict:
+    """Fetch load data for an ISO over the last N hours."""
+    api_key = get_api_key()
+    if not api_key:
+        raise ValueError("GRIDSTATUS_API_KEY not set")
+
+    if end_time is None:
+        end_time = datetime.now(timezone.utc)
+    start = end_time - timedelta(hours=hours)
+
+    url = f"{API_BASE_URL}/datasets/{iso_id}_standardized_5_min/query"
+    params = {
+        "start_time": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "end_time": end_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "resample_frequency": "1_HOUR",
+        "return_format": "json",
+        "json_schema": "array-of-arrays",
+        "api_key": api_key,
+        "limit": 500,
+    }
+
+    async with _make_client() as client:
+        response = await client.get(url, params=params)
+        response.raise_for_status()
+        return response.json()
+
+
+@dataclass
+class LoadPoint:
+    time_label: str
+    load: float | None
+    load_forecast: float | None
+    net_load: float | None
+
+
+def parse_load_response(raw: dict) -> list[LoadPoint]:
+    """Parse API response into load time-series points."""
+    data = raw.get("data", [])
+    if len(data) < 2:
+        return []
+
+    headers = data[0]
+    rows = data[1:]
+
+    time_idx = None
+    load_idx = None
+    forecast_idx = None
+    net_load_idx = None
+
+    for i, col in enumerate(headers):
+        if col == "interval_start_utc":
+            time_idx = i
+        elif col == "load.load":
+            load_idx = i
+        elif col == "load_forecast.load_forecast":
+            forecast_idx = i
+        elif col == "net_load":
+            net_load_idx = i
+
+    if time_idx is None:
+        return []
+
+    points: list[LoadPoint] = []
+    for row in rows:
+        ts = row[time_idx]
+        if isinstance(ts, str):
+            try:
+                dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                label = dt.strftime("%H:%M")
+            except ValueError:
+                label = str(ts)[:5]
+        else:
+            label = str(ts)
+
+        def _val(idx: int | None) -> float | None:
+            if idx is None or idx >= len(row):
+                return None
+            v = row[idx]
+            return float(v) if v is not None else None
+
+        points.append(
+            LoadPoint(
+                time_label=label,
+                load=_val(load_idx),
+                load_forecast=_val(forecast_idx),
+                net_load=_val(net_load_idx),
+            )
+        )
+
+    return points
 
 
 # --- ISOs Latest ---
@@ -196,7 +296,10 @@ def parse_isos_latest(raw: dict) -> list[ISOLatest]:
 
 
 async def fetch_lmp(
-    iso_id: str, location: str | None = None, hours: int = 24
+    iso_id: str,
+    location: str | None = None,
+    hours: int = 24,
+    end_time: datetime | None = None,
 ) -> tuple[dict, dict]:
     """Fetch real-time and day-ahead LMP for an ISO location.
 
@@ -206,8 +309,9 @@ async def fetch_lmp(
     if not api_key:
         raise ValueError("GRIDSTATUS_API_KEY not set")
 
-    now = datetime.now(timezone.utc)
-    start = now - timedelta(hours=hours)
+    if end_time is None:
+        end_time = datetime.now(timezone.utc)
+    start = end_time - timedelta(hours=hours)
     if location is None:
         location = ISO_DEFAULT_LMP_LOCATION[iso_id]
     rt_dataset = ISO_RT_LMP_DATASET[iso_id]
@@ -215,7 +319,7 @@ async def fetch_lmp(
 
     base_params = {
         "start_time": start.strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "end_time": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "end_time": end_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "filter_column": "location",
         "filter_value": location,
         "resample_frequency": "1_HOUR",
